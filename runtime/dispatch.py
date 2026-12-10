@@ -35,9 +35,12 @@ def invoke(command, body, role, path=None, request_key=None):
     checksum = sha256(canonical(body).encode()).hexdigest()
     if request_key is not None and (not request_key.isascii() or not 1 <= len(request_key) <= 96):
         raise BusinessError("Invalid idempotency key", 400)
-    # Authorization-sensitive reads must see the currently committed policy.
-    if command in getattr(domain, "NO_REPLAY", ()):
-        request_key = None
+    # 只读命令按当前策略即时重算，不参与请求键重放。
+    if command in domain.READ_ONLY:
+        # 高频在线查配走线程内复用连接上的只读事务，避免写事务提交、连接开关
+        # 与多余的 JSON 往返；HTTP 层在发送时再做一次序列化。
+        with storage.read_transaction(path) as conn:
+            return handler(conn, body, role)
     with storage.transaction(path) as conn:
         if request_key:
             old = conn.execute(

@@ -1,5 +1,33 @@
-"""留缝适配检索。"""
+"""留缝适配检索与查配推荐。"""
 from domain.inputs import fail, integer, one, rows, text
+
+
+def pair_still_valid(conn, relief, pad, measurement, expected_version, relief_revision):
+    """按凭证引用的那份留样直接复核，不依赖是否又有更新的读数。
+
+    原留样仍有效（未封存、未作废、版次未变）且三个硬筛仍成立时，
+    原配合凭证即可继续试装——即使同一垫片后来又复测过。
+    """
+    item = conn.execute('SELECT * FROM reliefs WHERE relief=?', (relief,)).fetchone()
+    gauge = conn.execute('SELECT * FROM measurements WHERE measurement=?', (measurement,)).fetchone()
+    stock = conn.execute('SELECT * FROM pads WHERE pad=?', (pad,)).fetchone()
+    if item is None or gauge is None or stock is None:
+        return False
+    if item['state'] != 'mountable' or item['revision'] != relief_revision:
+        return False
+    if gauge['status'] != 'calibrated' or gauge['version'] != expected_version:
+        return False
+    if gauge['pad'] != pad or stock['state'] != 'useful' or stock['remaining'] <= 0:
+        return False
+    if stock['finish'] != item['finish']:
+        return False
+    if gauge['press_force'] > item['limit_force']:
+        return False
+    if abs(gauge['measured_width'] - item['mouth']) > 1:
+        return False
+    if gauge['measured_depth'] > item['depth'] or item['depth'] - gauge['measured_depth'] > 5:
+        return False
+    return True
 
 
 def prove_fit(conn, body, role):
@@ -8,16 +36,27 @@ def prove_fit(conn, body, role):
     pad = text(body, 'pad')
     measurement = text(body, 'measurement')
     expected_version = integer(body, 'expected_version', 1)
-    current=compatible_pads(conn,{'relief':relief},role)
-    proof=next((x for x in current['pairs'] if x['pad']==pad and x['measurement']==measurement),None)
-    if proof is None or proof['version']!=expected_version:
-        fail('No calibrated pairing under the current exhibit constraints',code='fit_invalid')
+    item = one(conn, 'SELECT * FROM reliefs WHERE relief=?', (relief,))
+    gauge = one(
+        conn,
+        'SELECT * FROM measurements WHERE measurement=?',
+        (measurement,),
+        'Unknown measurement reference',
+    )
+    # 原留样仍有效即可凭原证试装；是否存在更新的复测读数不影响该凭证。
+    if (
+        gauge['pad'] != pad
+        or gauge['status'] != 'calibrated'
+        or gauge['version'] != expected_version
+        or not pair_still_valid(conn, relief, pad, measurement, expected_version, item['revision'])
+    ):
+        fail('No calibrated pairing under the current exhibit constraints', code='fit_invalid')
 
     row_id = conn.execute(
         'INSERT INTO fit_trials (pair, relief, pad, measurement, expected_version) VALUES (?, ?, ?, ?, ?)',
         (pair, relief, pad, measurement, expected_version,),
     ).lastrowid
-    conn.execute('UPDATE fit_trials SET relief_revision=? WHERE pair=?',(proof['relief_revision'],pair))
+    conn.execute('UPDATE fit_trials SET relief_revision=? WHERE pair=?', (item['revision'], pair))
     recorded = one(
         conn,
         'SELECT pair, relief, pad, measurement, expected_version FROM fit_trials WHERE rowid=?',
@@ -106,35 +145,70 @@ def candidate_counts(conn, body, role):
 
 
 
-
-def compatible_pads(conn,body,role):
-    item=one(conn,'SELECT * FROM reliefs WHERE relief=?',(text(body,'relief'),))
-    if item['state']!='mountable':
-        return {'count':0,'pairs':[],'reason':'closed_exhibit'}
-    tools=rows(conn,
+def compatible_pads(conn, body, role):
+    item = one(conn, 'SELECT * FROM reliefs WHERE relief=?', (text(body, 'relief'),))
+    if item['state'] != 'mountable':
+        return {'count': 0, 'pairs': [], 'reason': 'closed_exhibit'}
+    # 每份仍有效（calibrated）的留样都参与裁配，不再只保留最新一份；
+    # 同一垫片的历史读数因此可以继续支撑原配合凭证。
+    tools = rows(conn,
         "SELECT p.pad,p.revision,m.measurement,m.version,m.measured_width,m.measured_depth,m.press_force FROM pads p "
         "JOIN measurements m USING(pad) WHERE p.state='useful' AND p.remaining>0 AND p.finish=? "
         "AND m.status='calibrated' AND m.press_force<=? AND abs(m.measured_width-?)<=1 AND m.measured_depth<=? "
-        "ORDER BY m.rowid DESC",(item['finish'],item['limit_force'],item['mouth'],item['depth']))
-    best={}
+        "ORDER BY m.rowid DESC", (item['finish'], item['limit_force'], item['mouth'], item['depth']))
+    best = {}
     for m in tools:
-        gap=item['depth']-m['measured_depth']
-        if gap>5 or m['pad'] in best:
+        gap = item['depth'] - m['measured_depth']
+        if gap > 5 or m['pad'] in best:
             continue
-        penalty=3*abs(item['mouth']-m['measured_width'])+gap+4*m['press_force']/item['limit_force']
-        best[m['pad']]={'pad':m['pad'],'measurement':m['measurement'],'version':m['version'],
-                        'penalty':round(penalty,4),'relief_revision':item['revision']}
-    pairs=sorted(best.values(),key=lambda m:(m['penalty'],m['pad']))[:20]
-    return {'pairs':pairs,'count':len(pairs),'reason':'fit' if pairs else 'need_new_sample'}
+        penalty = 3 * abs(item['mouth'] - m['measured_width']) + gap + 4 * m['press_force'] / item['limit_force']
+        best[m['pad']] = {'pad': m['pad'], 'measurement': m['measurement'], 'version': m['version'],
+                          'penalty': round(penalty, 4), 'relief_revision': item['revision']}
+    pairs = sorted(best.values(), key=lambda m: (m['penalty'], m['pad']))[:20]
+    return {'pairs': pairs, 'count': len(pairs), 'reason': 'fit' if pairs else 'need_new_sample'}
+
+
+def recommend_pad(conn, body, role):
+    """为一个槽口确定唯一推荐款，单条覆盖索引查询完成。
+
+    槽口只装一片：先保证能齐平（gap 最小），再挑按起来更省力
+    （press_force 最小）的；口宽偏差与垫片号作为确定性的后续次序。
+    """
+    item = one(conn, 'SELECT * FROM reliefs WHERE relief=?', (text(body, 'relief'),))
+    if item['state'] != 'mountable':
+        return {'relief': item['relief'], 'recommended': None, 'reason': 'closed_exhibit'}
+    chosen = conn.execute(
+        "SELECT m.measurement,m.version,m.pad,m.press_force,m.measured_width,m.measured_depth,"
+        "(? - m.measured_depth) AS gap, abs(m.measured_width - ?) AS width_delta "
+        "FROM measurements m JOIN pads p USING(pad) "
+        "WHERE p.state='useful' AND p.remaining>0 AND p.finish=? AND m.status='calibrated' "
+        "AND m.press_force<=? AND abs(m.measured_width-?)<=1 AND m.measured_depth<=? "
+        "AND (? - m.measured_depth) BETWEEN 0 AND 5 "
+        "ORDER BY gap, m.press_force, width_delta, m.pad, m.measurement LIMIT 1",
+        (item['depth'], item['mouth'], item['finish'], item['limit_force'],
+         item['mouth'], item['depth'], item['depth']),
+    ).fetchone()
+    if chosen is None:
+        return {'relief': item['relief'], 'recommended': None, 'reason': 'need_new_sample'}
+    return {
+        'relief': item['relief'],
+        'recommended': chosen['pad'],
+        'measurement': chosen['measurement'],
+        'version': chosen['version'],
+        'press_force': chosen['press_force'],
+        'gap': chosen['gap'],
+        'width_delta': chosen['width_delta'],
+        'reason': 'flush_then_low_force',
+    }
 
 
 def fit_margins(conn, body, role):
     relief = text(body, 'relief')
     one(
-                                 conn,
-                                 'SELECT 1 FROM reliefs WHERE relief=?',
-                                 (relief,),
-                              )
+        conn,
+        'SELECT 1 FROM reliefs WHERE relief=?',
+        (relief,),
+    )
 
     data = rows(
         conn,

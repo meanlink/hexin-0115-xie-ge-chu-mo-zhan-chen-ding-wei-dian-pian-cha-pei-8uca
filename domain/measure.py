@@ -1,5 +1,6 @@
 """测压和尺寸留样。"""
 from domain.inputs import fail, integer, number, one, rows, text
+from domain.mount import expire
 
 
 def read_caliper(conn, body, role):
@@ -146,3 +147,55 @@ def discard_gauge(conn, body, role):
         'SELECT measurement, status, version FROM measurements WHERE measurement=?',
         (measurement,),
     ))
+
+
+def seal_sample(conn, body, role):
+    """登记晚到的留样封存记录，并立即把引用它的在装签单转为待复检。
+
+    即使还有同值留样，凭原单查到的仍是当初那份被封存的留样及其签单。
+    """
+    seal = text(body, 'seal')
+    measurement = text(body, 'measurement')
+    reason = text(body, 'reason')
+    expected_revision = integer(body, 'revision', 1)
+    previous = one(
+        conn,
+        'SELECT * FROM measurements WHERE measurement=?',
+        (measurement,),
+    )
+    if previous['status'] != 'calibrated':
+        fail('Current business state does not support this change', code='wrong_state')
+    if previous['version'] != expected_revision:
+        fail('A newer business revision is already present', code='stale_revision')
+
+    conn.execute(
+        "INSERT INTO sample_seals(seal, measurement, reason, sealed_revision) VALUES (?, ?, ?, ?)",
+        (seal, measurement, reason, expected_revision),
+    )
+    conn.execute(
+        "UPDATE measurements SET status='sealed', version=version+1 WHERE measurement=?",
+        (measurement,),
+    )
+    inspection = expire(conn)
+    return {
+        **dict(one(
+            conn,
+            'SELECT measurement, status, version FROM measurements WHERE measurement=?',
+            (measurement,),
+        )),
+        'seal': seal,
+        'inspection': inspection,
+    }
+
+
+def seal_list(conn, body, role):
+    data = rows(
+        conn,
+        'SELECT seal,measurement,reason,sealed_revision FROM sample_seals ORDER BY seal LIMIT 100',
+        (),
+    )
+    return {
+        'records': data,
+        'count': len(data),
+        'truncated': len(data) == 100,
+    }

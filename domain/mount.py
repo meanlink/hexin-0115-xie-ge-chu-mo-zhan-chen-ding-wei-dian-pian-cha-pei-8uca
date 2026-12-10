@@ -1,5 +1,6 @@
 """试装签单。"""
 from domain.inputs import fail, integer, one, rows, text
+from domain.fit import pair_still_valid
 
 
 def mount_spacer(conn, body, role):
@@ -7,13 +8,15 @@ def mount_spacer(conn, body, role):
     pair = text(body, 'pair')
     case_room = text(body, 'case_room')
     pair_generation = integer(body, 'pair_generation', 1)
-    proof=one(conn,'SELECT f.*,r.case_room FROM fit_trials f JOIN reliefs r USING(relief) WHERE f.pair=?',(pair,))
-    if proof['case_room']!=case_room or proof['generation']!=pair_generation or proof['state']!='verified':
-        fail('Confirm the current study fit and gallery room',code='stale_fit')
-    live=compatible_pads(conn,{'relief':proof['relief']},role)
-    if not any((p['pad'],p['measurement'],p['version'],p['relief_revision'])==
-               (proof['pad'],proof['measurement'],proof['expected_version'],proof['relief_revision']) for p in live['pairs']):
-        fail('Current measurements no longer support the fitting',code='fit_invalid')
+    proof = one(conn, 'SELECT f.*,r.case_room FROM fit_trials f JOIN reliefs r USING(relief) WHERE f.pair=?', (pair,))
+    if proof['case_room'] != case_room or proof['generation'] != pair_generation or proof['state'] != 'verified':
+        fail('Confirm the current study fit and gallery room', code='stale_fit')
+    # 直接复核凭证引用的那份留样：同值复测读数不会让原凭证失效。
+    if not pair_still_valid(
+        conn, proof['relief'], proof['pad'], proof['measurement'],
+        proof['expected_version'], proof['relief_revision'],
+    ):
+        fail('Current measurements no longer support the fitting', code='fit_invalid')
 
     row_id = conn.execute(
         'INSERT INTO mountings (fixing, pair, case_room, pair_generation) VALUES (?, ?, ?, ?)',
@@ -124,24 +127,40 @@ def replacement_slots(conn, body, role):
 
 
 
-from domain.fit import compatible_pads
-
-
-def reinspect_mountings(conn,body,role):
-    return {'inspection':expire(conn)}
+def reinspect_mountings(conn, body, role):
+    return {'inspection': expire(conn)}
 
 
 def expire(conn):
-    stale=rows(conn,"""
+    stale = rows(conn, """
         SELECT m.fixing,f.pair FROM mountings m JOIN fit_trials f USING(pair)
         JOIN measurements g USING(measurement) JOIN reliefs r USING(relief) JOIN pads p ON p.pad=f.pad
-        WHERE m.status='mounted' AND (p.state='recall' OR r.state='closed' OR g.status='discarded'
+        WHERE m.status='mounted' AND (p.state='recall' OR r.state='closed'
+        OR g.status IN ('discarded','sealed')
         OR g.version!=f.expected_version OR r.revision!=f.relief_revision) ORDER BY m.fixing
     """)
     for row in stale:
-        conn.execute("UPDATE mountings SET status='inspect' WHERE fixing=?",(row['fixing'],))
-        conn.execute("UPDATE fit_trials SET state='superseded',generation=generation+1 WHERE pair=?",(row['pair'],))
+        conn.execute("UPDATE mountings SET status='inspect' WHERE fixing=?", (row['fixing'],))
+        conn.execute("UPDATE fit_trials SET state='superseded',generation=generation+1 WHERE pair=?", (row['pair'],))
     return [x['fixing'] for x in stale]
+
+
+def mount_trace(conn, body, role):
+    """凭原试装单当即查到待复检状态、当初装的垫片和留样号。"""
+    fixing = text(body, 'fixing')
+    item = one(
+        conn,
+        """
+        SELECT m.fixing,m.status AS mounting_status,m.case_room,f.pair,f.pad,f.relief,
+               f.measurement,g.status AS sample_status,g.version AS sample_version
+        FROM mountings m JOIN fit_trials f USING(pair)
+        JOIN measurements g ON g.measurement=f.measurement
+        WHERE m.fixing=?
+        """,
+        (fixing,),
+        'Unknown mountings reference',
+    )
+    return dict(item)
 
 
 def mount_footprint(conn, body, role):

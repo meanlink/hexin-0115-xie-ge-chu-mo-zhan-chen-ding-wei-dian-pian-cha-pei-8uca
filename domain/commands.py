@@ -26,6 +26,8 @@ OPERATIONS = {
     'low-force-samples': (measure.low_force_samples, ('viewer', 'operator', 'admin')),
     'discard-list': (measure.discard_list, ('admin',)),
     'discard-gauge': (measure.discard_gauge, ('admin',)),
+    'seal-sample': (measure.seal_sample, ('admin',)),
+    'seal-list': (measure.seal_list, ('admin',)),
     'prove-fit': (fit.prove_fit, ('operator', 'admin')),
     'fit-record': (fit.fit_record, ('viewer', 'operator', 'admin')),
     'fit-by-case': (fit.fit_by_case, ('operator', 'admin')),
@@ -33,9 +35,11 @@ OPERATIONS = {
     'superseded-fits': (fit.superseded_fits, ('admin',)),
     'candidate-counts': (fit.candidate_counts, ('viewer', 'operator', 'admin')),
     'compatible-pads': (fit.compatible_pads, ('viewer', 'operator', 'admin')),
+    'recommend-pad': (fit.recommend_pad, ('viewer', 'operator', 'admin')),
     'fit-margins': (fit.fit_margins, ('operator', 'admin')),
     'mount-spacer': (mount.mount_spacer, ('admin',)),
     'mount-record': (mount.mount_record, ('viewer', 'operator', 'admin')),
+    'mount-trace': (mount.mount_trace, ('viewer', 'operator', 'admin')),
     'case-mountings': (mount.case_mountings, ('viewer', 'operator', 'admin')),
     'active-mountings': (mount.active_mountings, ('viewer', 'operator', 'admin')),
     'inspect-mountings': (mount.inspect_mountings, ('operator', 'admin')),
@@ -45,8 +49,21 @@ OPERATIONS = {
     'mount-footprint': (mount.mount_footprint, ('operator', 'admin')),
 }
 
-# Business decisions must be recomputed against current revisions and controls.
-NO_REPLAY = frozenset(OPERATIONS)
+# 纯读命令走复用的只读连接；其余均为写命令，使用短事务并写审计事件。
+READ_ONLY = frozenset({
+    'relief-record', 'case-reliefs', 'finish-conflicts', 'pressure-windows',
+    'closed-reliefs', 'throats',
+    'pad-record', 'lot-pads', 'reachable-by-depth', 'finish-qty', 'squish-ranges',
+    'recall-queue',
+    'measure-record', 'sample-history', 'operator-gauges', 'caliper-bounds',
+    'low-force-samples', 'discard-list', 'seal-list',
+    'fit-record', 'fit-by-case', 'fit-by-measurement', 'superseded-fits',
+    'candidate-counts', 'compatible-pads', 'recommend-pad', 'fit-margins',
+    'mount-record', 'mount-trace', 'case-mountings', 'active-mountings',
+    'inspect-mountings', 'supplier-exposure', 'replacement-slots', 'mount-footprint',
+})
+# 签单类写操作可凭请求键安全重放（重试不重复扣片）；其余写操作每次按当前版次重算。
+REPLAYABLE = frozenset({'mount-spacer'})
 
 
 def worker_once(conn):

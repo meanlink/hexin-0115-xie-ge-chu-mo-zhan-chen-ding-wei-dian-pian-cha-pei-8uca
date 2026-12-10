@@ -57,7 +57,7 @@ from threading import Thread
 from unittest.mock import patch
 
 from app import main
-from domain.commands import OPERATIONS
+from domain.commands import OPERATIONS, READ_ONLY
 from runtime import dispatch, services, storage
 from runtime.web import Handler
 
@@ -218,8 +218,10 @@ class LocalOperationsTests(ScenarioCase):
 
     def test_audit_chain_advances_only_through_committed_changes(self):
         with patch.dict(os.environ, {'SERVICE_DATABASE':str(self.db)}):
-            _,command,role,body,*_=load()['scenario'][0]
-            self.call(command,body,role)
+            # 审计链只由写命令推进；读命令走只读连接，不产生事件。
+            self.call('read-caliper', {'measurement': 'cal-8', 'pad': 'pad-4',
+                                       'measured_width': 25, 'measured_depth': 8,
+                                       'press_force': 55, 'operator': 'Nora'}, 'operator')
             services.attest()
             self.rejected(404,'nonexistent-command',{})
             services.attest()
@@ -248,8 +250,10 @@ class LocalOperationsTests(ScenarioCase):
                 self.rejected(status,name,body,role,fields.get('error'))
         with closing(storage.connect(self.db)) as conn:
             self.assertEqual(conn.execute('PRAGMA foreign_key_check').fetchall(),[])
+            # 仅写命令产生审计事件；fixture 的六个步骤中有三个写操作。
             committed=conn.execute('SELECT count(*) FROM service_events').fetchone()[0]
-        self.assertEqual(committed,sum(s[4]==200 for s in load()['scenario']))
+        write_steps=sum(s[4]==200 and s[1] not in READ_ONLY for s in load()['scenario'])
+        self.assertEqual(committed,write_steps)
 
     def test_separate_databases_do_not_share_workflow_results(self):
         first=load()['scenario'][0]
@@ -259,7 +263,15 @@ class LocalOperationsTests(ScenarioCase):
         with closing(storage.connect(other)) as conn:
             self.assertEqual(conn.execute('SELECT count(*) FROM service_events').fetchone()[0],0)
         with closing(storage.connect(self.db)) as conn:
+            # 首步是读命令不产生事件；补一个写命令验证事件只落在本库。
+            self.assertEqual(conn.execute('SELECT count(*) FROM service_events').fetchone()[0],0)
+        self.call('read-caliper', {'measurement': 'cal-9', 'pad': 'pad-4',
+                                   'measured_width': 25, 'measured_depth': 8,
+                                   'press_force': 58, 'operator': 'Nora'}, 'operator')
+        with closing(storage.connect(self.db)) as conn:
             self.assertEqual(conn.execute('SELECT count(*) FROM service_events').fetchone()[0],1)
+        with closing(storage.connect(other)) as conn:
+            self.assertEqual(conn.execute('SELECT count(*) FROM service_events').fetchone()[0],0)
 
     def test_repeat_seed_preserves_post_fixture_business_commands(self):
         _, command, role, body, _, fields=load()['scenario'][0]
@@ -280,14 +292,13 @@ class LocalOperationsTests(ScenarioCase):
             snapshot=Path(self.db).with_name('latest.snapshot')
             with closing(storage.connect(snapshot)) as conn:
                 self.assertEqual(conn.execute('SELECT count(*) FROM service_events').fetchone()[0],0)
-            _, command, role, body, _, fields=load()['scenario'][0]
-            actual=self.call(command,body,role)
-            for field,value in fields.items():
-                self.assertEqual(actual[field],value)
+            write_command=('read-caliper','operator',{'measurement':'cal-10','pad':'pad-4',
+                'measured_width':25,'measured_depth':8,'press_force':60,'operator':'Nora'})
+            self.call(write_command[0],write_command[2],write_command[1])
             services.snapshot()
         with closing(storage.connect(snapshot)) as conn:
             events=conn.execute('SELECT operation,role FROM service_events').fetchall()
-            self.assertEqual([tuple(row) for row in events],[(command,role)])
+            self.assertEqual([tuple(row) for row in events],[(write_command[0],write_command[1])])
 
     def test_cli_json_failure_leaves_no_open_transaction(self):
         status,payload=self.invoke_cli('call','unknown-scope','--body','{')
